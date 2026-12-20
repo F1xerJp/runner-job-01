@@ -15,34 +15,67 @@ env:
   OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
   OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
   OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+  OCI_STACK_OCID: ${{ secrets.OCI_STACK_OCID }}
 
 jobs:
   retry-apply:
     runs-on: ubuntu-latest
     steps:
-      - name: Check existing APPLY jobs
-        id: check_jobs
-        uses: oracle-actions/run-oci-cli-command@v1.3.2
-        with:
-          command: 'resource-manager job list --stack-id ${{ secrets.OCI_STACK_OCID }} --all'
-          query: 'data[?operation==`APPLY` && ("lifecycle-state"==`SUCCEEDED` || "lifecycle-state"==`ACCEPTED` || "lifecycle-state"==`IN_PROGRESS`)].id'
-
-      - name: Decide whether to apply
-        id: decide
-        env:
-          ACTIVE_OR_DONE: ${{ steps.check_jobs.outputs.output }}
+      - name: Setup OCI CLI and check/apply stack
         run: |
-          CLEAN=$(printf '%s' "$ACTIVE_OR_DONE" | tr -d '[:space:]')
-          if [ -n "$CLEAN" ] && [ "$CLEAN" != "[]" ] && [ "$CLEAN" != "null" ]; then
-            echo "should_apply=false" >> "$GITHUB_OUTPUT"
-            echo "Existing apply job is active or succeeded. Skipping."
-          else
-            echo "should_apply=true" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          KEY_FILE="$RUNNER_TEMP/oci_api_key.pem"
+          CONFIG_FILE="$RUNNER_TEMP/oci_config"
+          VENV_DIR="$RUNNER_TEMP/oci-venv"
+          trap 'rm -f "$KEY_FILE" "$CONFIG_FILE"' EXIT
+
+          printf '%s\n' "$OCI_CLI_KEY_CONTENT" \
+            | tr -d '\r' \
+            | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^OCI_API_KEY$/d' -e '/^$/d' \
+            > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+
+          {
+            echo "[DEFAULT]"
+            printf 'user=%s\n' "$(printf '%s' "$OCI_CLI_USER" | tr -d '[:space:]')"
+            printf 'fingerprint=%s\n' "$(printf '%s' "$OCI_CLI_FINGERPRINT" | tr -d '[:space:]')"
+            printf 'tenancy=%s\n' "$(printf '%s' "$OCI_CLI_TENANCY" | tr -d '[:space:]')"
+            printf 'region=%s\n' "$(printf '%s' "$OCI_CLI_REGION" | tr -d '[:space:]')"
+            printf 'key_file=%s\n' "$KEY_FILE"
+          } > "$CONFIG_FILE"
+          chmod 600 "$CONFIG_FILE"
+
+          STACK_OCID=$(printf '%s' "$OCI_STACK_OCID" | tr -d '[:space:]')
+
+          python3 -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/pip" install --quiet --disable-pip-version-check oci-cli
+          OCI_BIN="$VENV_DIR/bin/oci"
+
+          JOBS_JSON=$("$OCI_BIN" resource-manager job list \
+            --config-file "$CONFIG_FILE" \
+            --stack-id "$STACK_OCID" \
+            --all \
+            --output json)
+
+          if [ -z "$JOBS_JSON" ]; then
+            JOBS_JSON='{"data":[]}'
           fi
 
-      - name: Trigger Apply job
-        if: steps.decide.outputs.should_apply == 'true'
-        uses: oracle-actions/run-oci-cli-command@v1.3.2
-        with:
-          command: 'resource-manager job create-apply-job --stack-id ${{ secrets.OCI_STACK_OCID }} --execution-plan-strategy AUTO_APPROVED'
-          query: 'data.{id: id, state: "lifecycle-state"}'
+          ACTIVE_OR_DONE=$(printf '%s' "$JOBS_JSON" | jq -r '[(.data // [])[] | select(.operation == "APPLY" and (.["lifecycle-state"] == "SUCCEEDED" or .["lifecycle-state"] == "ACCEPTED" or .["lifecycle-state"] == "IN_PROGRESS"))] | length')
+
+          echo "Active or succeeded APPLY jobs: $ACTIVE_OR_DONE"
+
+          if [ "$ACTIVE_OR_DONE" -gt 0 ]; then
+            echo "Existing apply job is active or succeeded. Skipping."
+            exit 0
+          fi
+
+          RESULT_STATE=$("$OCI_BIN" resource-manager job create-apply-job \
+            --config-file "$CONFIG_FILE" \
+            --stack-id "$STACK_OCID" \
+            --execution-plan-strategy AUTO_APPROVED \
+            --query 'data."lifecycle-state"' \
+            --raw-output)
+
+          echo "Apply job submitted. State: $RESULT_STATE"
