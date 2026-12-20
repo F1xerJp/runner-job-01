@@ -1,0 +1,48 @@
+name: Retry Stack
+
+on:
+  schedule:
+    - cron: '4,19,34,49 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: oci-retry
+  cancel-in-progress: false
+
+env:
+  OCI_CLI_USER: ${{ secrets.OCI_CLI_USER }}
+  OCI_CLI_TENANCY: ${{ secrets.OCI_CLI_TENANCY }}
+  OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CLI_FINGERPRINT }}
+  OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CLI_KEY_CONTENT }}
+  OCI_CLI_REGION: ${{ secrets.OCI_CLI_REGION }}
+
+jobs:
+  retry-apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check existing APPLY jobs
+        id: check_jobs
+        uses: oracle-actions/run-oci-cli-command@v1.3.2
+        with:
+          command: 'resource-manager job list --stack-id ${{ secrets.OCI_STACK_OCID }} --all'
+          query: 'data[?operation==`APPLY` && ("lifecycle-state"==`SUCCEEDED` || "lifecycle-state"==`ACCEPTED` || "lifecycle-state"==`IN_PROGRESS`)].id'
+
+      - name: Decide whether to apply
+        id: decide
+        env:
+          ACTIVE_OR_DONE: ${{ steps.check_jobs.outputs.output }}
+        run: |
+          CLEAN=$(printf '%s' "$ACTIVE_OR_DONE" | tr -d '[:space:]')
+          if [ -n "$CLEAN" ] && [ "$CLEAN" != "[]" ] && [ "$CLEAN" != "null" ]; then
+            echo "should_apply=false" >> "$GITHUB_OUTPUT"
+            echo "Existing apply job is active or succeeded. Skipping."
+          else
+            echo "should_apply=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Trigger Apply job
+        if: steps.decide.outputs.should_apply == 'true'
+        uses: oracle-actions/run-oci-cli-command@v1.3.2
+        with:
+          command: 'resource-manager job create-apply-job --stack-id ${{ secrets.OCI_STACK_OCID }} --execution-plan-strategy AUTO_APPROVED'
+          query: 'data.{id: id, state: "lifecycle-state"}'
